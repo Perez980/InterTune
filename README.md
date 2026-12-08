@@ -222,8 +222,8 @@ What 0.13 brought is in [its release notes](https://github.com/ItzSkyeYT/InterTu
 
 `[ ]` One engine for Quick picks, the queue and radios, Home's shelves and Discover, rebuilt from the ground up *(in progress)*\
 `[ ]` New signals: the songs you just played, when you skip, what you replay and what you find again yourself\
-`[ ]` Learning on your phone that's fair to new songs, starting from what works for many listeners\
-`[ ]` The reason for each pick, on a long press\
+`[~]` Learning on your phone that's fair to new songs, starting from what works for many listeners\
+`[~]` The reason for each pick, on a long press\
 `[ ]` Testers first, then everyone once it beats today's picks\
 `[x]` Similar songs from ListenBrainz, in place of Last.fm\
 `[~]` ListenBrainz's playlists made for you on Home, and its picks in Discover\
@@ -236,7 +236,7 @@ What 0.13 brought is in [its release notes](https://github.com/ItzSkyeYT/InterTu
 <details>
 <summary><b>After 0.13</b></summary>
 
-`[~]` A faster app: going back to Home and opening the queue take about half the time, and it starts sooner\
+`[~]` A faster app: Quick picks show at once, going back to Home and opening the queue take about half the time, and it starts sooner\
 `[ ]` Downloaded songs offers to remove the extra copies an old bug left, once it can tell which files are complete\
 `[x]` Save your recap as a video to share, with its music\
 `[ ]` Premium accounts get the 256 kbps stream\
@@ -244,8 +244,9 @@ What 0.13 brought is in [its release notes](https://github.com/ItzSkyeYT/InterTu
 `[ ]` Better word by word lyrics\
 `[ ]` Match your library from another service by logging in to it\
 `[x]` A switch to keep Liquid glass's layout, the player and its buttons where they are, drawn without the glass\
-`[ ]` Discord Rich Presence: what you play on your Discord profile, off until you turn it on (it signs in to Discord as you)\
+`[~]` Discord Rich Presence: what you play on your Discord profile, off until you turn it on (it signs in to Discord as you)\
 `[ ]` Connect your devices over your Wi-Fi: a phone, watch, TV or tablet as the remote or the speaker, paired once, off until you turn it on *(after 0.14)*\
+`[~]` Podcasts from YouTube Music: shows and episodes in search and your library, each episode carrying on where you stopped, and kept out of your recommendations and your Recap *(after 0.14)* ([#354](https://github.com/ItzSkyeYT/InterTune/issues/354))\
 `[ ]` Paste or share a YouTube link to play it as a song and download it *(0.13.5)*\
 `[x]` Speed dial on Home, or Keep listening as before: your pick in Look and feel\
 `[x]` Lyrics in big lines, each singer on their own side, with a menu to fix them or pick where they come from\
@@ -254,12 +255,12 @@ What 0.13 brought is in [its release notes](https://github.com/ItzSkyeYT/InterTu
 `[x]` Playlist folders\
 `[x]` Living blur in your own colours for a song, one to five, picked from its cover\
 `[ ]` Music videos ([#96](https://github.com/ItzSkyeYT/InterTune/issues/96))\
-`[ ]` Bring your library over from InnerTune, ViMusic, SimpMusic or Kreate\
+`[~]` Bring your library over from InnerTune, ViMusic, SimpMusic or Kreate\
 `[~]` A thumbs down that YouTube Music hears too, then a Dislike button in the notification ([#171](https://github.com/ItzSkyeYT/InterTune/issues/171))\
 `[x]` NetEase Cloud Music as a lyrics source, for more word by word lyrics\
 `[x]` Lock a room so no one new can join, even with the code\
 `[~]` Emoji reactions in a room\
-`[ ]` Lyrics translated by AI with your own key, if you turn it on ([#177](https://github.com/ItzSkyeYT/InterTune/issues/177))\
+`[~]` Lyrics translated by AI with your own key, if you turn it on ([#177](https://github.com/ItzSkyeYT/InterTune/issues/177))\
 `[ ]` A page with every poll, to see or change what you answered\
 `[ ]` Music to a speaker of your choice while a call stays on the phone ([#117](https://github.com/ItzSkyeYT/InterTune/issues/117))\
 `[~]` InterTune's own screen on Chromecasts, with Google Home's Next button working\
@@ -268,7 +269,7 @@ What 0.13 brought is in [its release notes](https://github.com/ItzSkyeYT/InterTu
 `[ ]` Tablets: settings in two panes, and the player as a side pane that can show lyrics *(in progress)* ([#140](https://github.com/ItzSkyeYT/InterTune/issues/140))\
 `[ ]` A look made for foldable and flip phones *(in progress)*\
 `[ ]` Play or shuffle the whole Quick picks row from its title\
-`[ ]` Your own songs: an artist or genre with & or a comma in its name stays whole
+`[~]` Your own songs: an artist or genre with & or a comma in its name stays whole
 
 </details>
 
@@ -344,9 +345,11 @@ Thank you so much, everyone, for your support in this growing project!
 
 <p align="center"><sub>Some donors chose not to be named here. Thank you to them too.</sub></p>
 
+<p align="center"><img src="https://raw.githubusercontent.com/ItzSkyeYT/InterTune/visionos-fix/assets/donors/vicrattlehead.png" width="64" height="64" alt="VicRattlehead"><br><b>VicRattlehead</b><br><sub>Gave on Ko-fi · December 2026</sub></p>
+
 <!-- The app's About > Support InterTune and the site read the donors' names from this table (utils/Donors.kt, tools/site/build.py):
      one cell a donor, the name in bold first. A new donor goes in both here and above.
-<table><tr><td><b>Dismorphism</b></td><td><b>Ti-Die</b></td><td><b>frances</b></td><td><b>Geogos</b></td><td><b>Tortouli (TortonT on bbo)</b></td></tr></table>
+<table><tr><td><b>Dismorphism</b></td><td><b>Ti-Die</b></td><td><b>frances</b></td><td><b>Geogos</b></td><td><b>Tortouli (TortonT on bbo)</b></td><td><b>VicRattlehead</b></td></tr></table>
 -->
 
 <br>

@@ -876,7 +876,7 @@ private fun LiveDot(connected: Boolean) {
  */
 @Composable
 private fun RoomQrDialog(code: RoomCode, onDismiss: () -> Unit) {
-    val modules = remember(code) { RoomQr.modules(code.appLink) }
+    val modules = remember(code) { RoomQr.modules(code.webLink) }
     val screen = LocalConfiguration.current
     // As large as fits: most of the width upright, about half the height on its side.
     val side = minOf(300, (screen.screenWidthDp * 0.62f).toInt(), (screen.screenHeightDp * 0.5f).toInt()).dp
@@ -1401,7 +1401,8 @@ private const val IN_STEP_MS = 25L
  */
 internal fun codeTyped(input: String, before: String = ""): String {
     RoomCode.parse(input)?.let { return it.raw }
-    val inside = Regex("(?:${Regex.escape(RoomCode.APP_LINK)}|${Regex.escape(RoomCode.WEB_LINK)})([A-Za-z0-9]{${RoomCode.LENGTH}})", RegexOption.IGNORE_CASE).find(input)?.groupValues?.get(1)
+    val prefixes = (listOf(RoomCode.APP_LINK) + RoomCode.WEB_LINKS).joinToString("|") { Regex.escape(it) }
+    val inside = Regex("(?:$prefixes)([A-Za-z0-9]{${RoomCode.LENGTH}})", RegexOption.IGNORE_CASE).find(input)?.groupValues?.get(1)
         ?: Regex("\\b[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}\\b").find(input)?.value
     RoomCode.parse(inside)?.let { return it.raw }
     if ("://" in input || input.count { it.isLetterOrDigit() } > RoomCode.LENGTH + 2) return before

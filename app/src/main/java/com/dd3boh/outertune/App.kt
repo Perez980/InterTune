@@ -9,6 +9,7 @@
 
 package com.dd3boh.outertune
 
+import com.dd3boh.outertune.utils.LoadTiming
 import com.dd3boh.outertune.recap.RecapAlert
 import com.dd3boh.outertune.ui.component.Haptics
 import com.dd3boh.outertune.utils.AppLanguage
@@ -95,6 +96,7 @@ import com.dd3boh.outertune.utils.YouTubeRegion
 import com.dd3boh.outertune.utils.YouTubeTrouble
 import com.dd3boh.outertune.utils.StreamOrder
 import com.dd3boh.outertune.utils.RemoteRoutes
+import com.dd3boh.outertune.utils.AddressBook
 import com.dd3boh.outertune.utils.CheckedPictureFetcher
 import com.dd3boh.outertune.utils.CheckedPictureKeyer
 import com.dd3boh.outertune.utils.CheckedPictures
@@ -106,6 +108,7 @@ import com.zionhuang.innertube.YouTube
 import dagger.hilt.android.HiltAndroidApp
 import com.dd3boh.outertune.listenbrainz.ListenBrainzWorker
 import com.dd3boh.outertune.listenbrainz.ListenOutbox
+import com.dd3boh.outertune.lyrics.LyricsVideo
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -153,6 +156,8 @@ class App : Application(), SingletonImageLoader.Factory {
         CrashLog.install(this)
         // Before there is a player: what Media3 logs for itself names the phone's address too.
         PlayerLogger.install()
+        // Before any request: how long loading takes, in the log on a test phone that asks for it (LoadTiming).
+        LoadTiming.install()
         // This run's own lines, kept for Report a problem after the phone's log has moved on. See RunLogs.
         if (Unreleased.PREVIOUS_LOGS) GlobalScope.launch(Dispatchers.IO) { RunLogs.start(this@App) }
         // What Report a problem tells of the last few minutes: the app in front or not, the settings changed.
@@ -161,6 +166,8 @@ class App : Application(), SingletonImageLoader.Factory {
         Haptics.start(this)
         // Before anything can read a built-in key: until it has run they all read as empty.
         BuiltInKeys.verify(this)
+        // And the signed address book taken before, so every address read from here on is where it is now.
+        AddressBook.load(this)
         // Before anything reads Battery use: the phone's battery saver can turn Saver on (PhoneBatterySaver).
         PhoneBatterySaver.start(this)
         // Plays still waiting for ListenBrainz go once there is a connection: a look for the file, off the main thread.
@@ -175,6 +182,9 @@ class App : Application(), SingletonImageLoader.Factory {
         // 0.11 and 0.11.1 showed a test row that wrote the Bluetooth devices nearby to files in
         // this folder, which Android backs up. Nothing ever read them, so they go.
         GlobalScope.launch(Dispatchers.IO) { ProximityProbe.forgetOldLogs(getExternalFilesDir(null)) }
+        // The lyrics videos of over an hour ago: Android clears nothing in the app's own files, where
+        // they are made (LyricsVideo). In the cache too, where they were up to 0.13.
+        GlobalScope.launch(Dispatchers.IO) { runCatching { for (place in listOf(filesDir, cacheDir)) LyricsVideo.clearOld(place) } }
         // Once Last.fm has refused the app's key (LastFmEnd), its account goes too, once: a
         // sign-in nobody can use stays out of the settings and of backups.
         GlobalScope.launch(Dispatchers.IO) { Scrobbler.forgetIfClosed(dataStore) }
