@@ -9,6 +9,7 @@
 
 package com.dd3boh.outertune
 
+import com.dd3boh.outertune.ui.utils.WebPages
 import com.dd3boh.outertune.utils.AppLanguage
 import com.dd3boh.outertune.utils.ArtistCreditRepair
 import android.content.Context
@@ -59,12 +60,14 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.statusBars
@@ -515,6 +518,9 @@ private const val NO_SONG_GRACE_MS = 2500L
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     val MAIN_TAG = "MainOtActivity"
+
+    /** When the page shown last changed (SystemClock.uptimeMillis), by a tap on a tab or any other way: see tabTapGoes. */
+    private var lastPageChangeAt = 0L
 
     /** Before Android 13 the app's language is ours to apply (AppLanguage); later the platform has done it. */
     override fun attachBaseContext(newBase: Context) {
@@ -1395,13 +1401,12 @@ class MainActivity : ComponentActivity() {
                 val liquidGlass by rememberPreference(PlayerLiquidGlassKey, defaultValue = false)
                 val glassIntensity by rememberPreference(PlayerGlassIntensityKey, defaultValue = 1f)
                 // TIRAMISU because lens() needs a RuntimeShader; below it the switch still gives the
-                // richer colours and the plain dock (plainDock). !useNavRail because playerAwareWindowInsets reserves left = 80dp
-                // on tablets, so nothing ever scrolls behind the rail and a glass rail would be a
-                // full offscreen pass refracting the flat surface fill. A phone on its side has
-                // the rail too, and still has the page scrolling behind its search pill and its
-                // mini player, so those two keep their glass there; the rail itself stays solid.
-                val backdropAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        (!useNavRail || landscape.active)
+                // richer colours and the plain dock (plainDock). The side rail itself is always solid:
+                // playerAwareWindowInsets keeps the page clear of it, so a glass rail would only bend
+                // its own flat fill. Beside it the page still scrolls behind the search pill and the
+                // mini player, on a phone on its side as on a tablet, so those keep their glass (a
+                // tablet in landscape had none at all, 6anjiro on Discord, 10 Dec 2026).
+                val backdropAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 val navGlass = liquidGlass && backdropAvailable
                 // Below Android 13 there is no glass to draw, but the floating dock is only a shape:
                 // with Liquid glass on there, the bar keeps the dock's shape and margins with a plain
@@ -1409,7 +1414,8 @@ class MainActivity : ComponentActivity() {
                 val plainDock = liquidGlass && !navGlass && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && !useNavRail
                 // Saver keeps the glass where it is and draws it still: no layer is recorded for it
                 // and no panel blurs or bends one (BatteryUse.glassStill, LocalGlassStill).
-                val glassStill = BatteryUse.glassStill(batteryMode)
+                // And while a web page is on screen, which can't be drawn into a layer (WebPages).
+                val glassStill = BatteryUse.glassStill(batteryMode) || WebPages.onScreen
                 val appBackdrop = rememberLayerBackdrop()
 
                 val navController = rememberNavController()
@@ -1419,6 +1425,13 @@ class MainActivity : ComponentActivity() {
                     val listener = NavController.OnDestinationChangedListener { _, destination, _ -> ReportTrail.thisRun.screen(destination.route) }
                     navController.addOnDestinationChangedListener(listener)
                     onDispose { navController.removeOnDestinationChangedListener(listener) }
+                }
+                // Every change of page starts the tab guard's clock (tabTapGoes), not only a tap on a tab: a tab tapped
+                // while an album, an artist or Settings still slides in can meet the same destroyed entry (#425).
+                DisposableEffect(navController) {
+                    val changed = NavController.OnDestinationChangedListener { _, _, _ -> lastPageChangeAt = SystemClock.uptimeMillis() }
+                    navController.addOnDestinationChangedListener(changed)
+                    onDispose { navController.removeOnDestinationChangedListener(changed) }
                 }
 
                 /**
@@ -2521,7 +2534,11 @@ class MainActivity : ComponentActivity() {
                                             // No label at all when slim: an empty one still kept its room and
                                             // lifted the icon off the bar's middle (dvd, 27 Oct 2026).
                                             label = if (slimNav) null else ({ TabLabel(stringResource(screen.titleId), tabNames) }),
-                                            onClick = {
+                                            onClick = tap@{
+                                                // Another tab while the page shown still settles: the tap does nothing
+                                                // at all, to the player and the search either (tabTapGoes, #425).
+                                                val sameTab = navBackStackEntry?.destination?.hierarchy?.any { it.route == screen.route } == true
+                                                if (!sameTab && !tabTapGoes(navController.currentBackStackEntry?.lifecycle?.currentState, this@MainActivity.lifecycle.currentState, SystemClock.uptimeMillis() - lastPageChangeAt)) return@tap
                                                 if (playerBottomSheetState.isExpanded) {
                                                     playerBottomSheetState.collapseSoft()
                                                 }
@@ -2536,7 +2553,7 @@ class MainActivity : ComponentActivity() {
                                                     searchActive = false
                                                 }
 
-                                                if (navBackStackEntry?.destination?.hierarchy?.any { it.route == screen.route } == true) {
+                                                if (sameTab) {
                                                     searchQuery.value = TextFieldValue()
                                                     if (!searchActive) {
                                                         navBackStackEntry?.savedStateHandle?.set(
@@ -2545,6 +2562,7 @@ class MainActivity : ComponentActivity() {
                                                         )
                                                     }
                                                 } else {
+                                                    lastPageChangeAt = SystemClock.uptimeMillis()
                                                     searchGoesWithPage(searchWasOpen)
                                                     navigateToNavTab(navController, screen.route, navigationItems, navBackStackEntry)
                                                 }
@@ -2628,7 +2646,11 @@ class MainActivity : ComponentActivity() {
                                             // No label at all when slim: an empty one still kept its room and
                                             // lifted the icon off the bar's middle (dvd, 27 Oct 2026).
                                             label = if (slimNav) null else ({ TabLabel(stringResource(screen.titleId), tabNames) }),
-                                            onClick = {
+                                            onClick = tap@{
+                                                // Another tab while the page shown still settles: the tap does nothing
+                                                // at all, to the player and the search either (tabTapGoes, #425).
+                                                val sameTab = navBackStackEntry?.destination?.hierarchy?.any { it.route == screen.route } == true
+                                                if (!sameTab && !tabTapGoes(navController.currentBackStackEntry?.lifecycle?.currentState, this@MainActivity.lifecycle.currentState, SystemClock.uptimeMillis() - lastPageChangeAt)) return@tap
                                                 if (playerBottomSheetState.isExpanded) {
                                                     playerBottomSheetState.collapseSoft()
                                                 }
@@ -2642,7 +2664,7 @@ class MainActivity : ComponentActivity() {
                                                     searchActive = false
                                                 }
 
-                                                if (navBackStackEntry?.destination?.hierarchy?.any { it.route == screen.route } == true) {
+                                                if (sameTab) {
                                                     searchQuery.value = TextFieldValue()
                                                     if (!searchActive) {
                                                         navBackStackEntry?.savedStateHandle?.set(
@@ -2651,6 +2673,7 @@ class MainActivity : ComponentActivity() {
                                                         )
                                                     }
                                                 } else {
+                                                    lastPageChangeAt = SystemClock.uptimeMillis()
                                                     searchGoesWithPage(searchWasOpen)
                                                     navigateToNavTab(navController, screen.route, navigationItems, navBackStackEntry)
                                                 }
@@ -2852,6 +2875,10 @@ class MainActivity : ComponentActivity() {
                             // the top, under the status bar: at the bottom they sat on the player's own Play and Pause (his
                             // screenshot of 24 Nov 2026, the queue's Undo over the controls for its ten seconds). There,
                             // under a room's proposal card when one waits: drawn after them, it hid them, Undo and all.
+                            // The one place the app's messages are drawn: the screens drew a copy of their own from the same
+                            // state, so every message was there twice, and a local playlist's copy sat under the tab dock,
+                            // seen through the glass (a tester's screenshot of 8 Dec 2026). Over the keyboard while one is
+                            // open, as the playlists' own copies were.
                             var proposalCardHeight by remember { mutableIntStateOf(0) }
                             SnackbarHost(
                                 hostState = snackbarHostState,
@@ -2863,7 +2890,7 @@ class MainActivity : ComponentActivity() {
                                         .align(Alignment.TopCenter)
                                 } else {
                                     Modifier
-                                        .windowInsetsPadding(LocalPlayerAwareWindowInsets.current)
+                                        .windowInsetsPadding(LocalPlayerAwareWindowInsets.current.union(WindowInsets.ime))
                                         .align(Alignment.BottomCenter)
                                 },
                             )
@@ -2970,6 +2997,24 @@ private fun TabLabel(text: String, names: SameTextSize) {
  * arrow at its top pops it, before anything is parked. If the tab then showing is the one
  * tapped, that is all there is to do.
  */
+/** The longest a change of page keeps the next tap on a tab waiting, should the page never settle: see [tabTapGoes]. */
+internal const val TAB_SWITCH_HOLD_MS = 1_000L
+
+/**
+ * Whether a tap on a tab of the bar or the rail may change tab now: not while the last change of page still animates
+ * (a tab's, or any other: an album opened, Back), and never held longer than [TAB_SWITCH_HOLD_MS] after it
+ * ([sinceSwitchMs]). A tap that may not does nothing at all. Until the animation ends the page [shown] is
+ * short of the activity's own state ([host]): STARTED while the activity is RESUMED. Tabs saved and restored under a
+ * running animation crashed inside navigation-compose's NavHost (#425, a Xiaomi on Android 17 after five quick taps on
+ * the bar's three tabs: "You cannot access the NavBackStackEntry's ViewModels after the NavBackStackEntry is
+ * destroyed"). Measured against the activity rather than RESUMED, so an app beside another in split screen on Android
+ * 7 to 9, only STARTED until it is tapped, still takes that tap. The cap: an animation that stalls (on 11 Dec the
+ * emulator's bar once seemed to ignore taps for half a minute after a run of quick ones) never leaves the bar dead.
+ * Only taps wait: a launcher shortcut at start and the tour's way home navigate before the page is resumed, and must.
+ */
+internal fun tabTapGoes(shown: Lifecycle.State?, host: Lifecycle.State, sinceSwitchMs: Long): Boolean =
+    shown != null && (shown.isAtLeast(host) || sinceSwitchMs >= TAB_SWITCH_HOLD_MS)
+
 private fun navigateToNavTab(
     navController: NavHostController,
     route: String,

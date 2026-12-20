@@ -34,6 +34,7 @@ import android.net.ConnectivityManager
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
@@ -114,6 +115,7 @@ import com.dd3boh.outertune.constants.RELATED_RETRY_COOLDOWN_MS
 import com.dd3boh.outertune.constants.MaxQueuesKey
 import com.dd3boh.outertune.constants.MaxSongCacheSizeKey
 import com.dd3boh.outertune.constants.MediaControlButtonsKey
+import com.dd3boh.outertune.constants.MediaControlLayoutKey
 import com.dd3boh.outertune.constants.MediaSessionConstants.CommandToggleLibrary
 import com.dd3boh.outertune.constants.MediaSessionConstants.CommandToggleLike
 import com.dd3boh.outertune.constants.MediaSessionConstants.CommandToggleDislike
@@ -788,13 +790,38 @@ class MusicService : MediaLibraryService(),
 
     /** Whether a car is showing the player: its row of buttons is then laid out for a driver. */
     private var inCar = false
+
+    /**
+     * Whether Android Auto or a car's own system is connected, in every build: a car plays only the app that holds audio
+     * focus, so while one is the player takes it, whatever Let other apps play at the same time says ([applyAudioFocus]).
+     */
+    private var carConnected = false
+
+    /** Let other apps play at the same time (ShareAudioFocusKey), as last read. */
+    private var sharesFocus = false
     private val carType by lazy { androidx.car.app.connection.CarConnection(this).type }
     private val carWatch = androidx.lifecycle.Observer<Int> { type ->
         val now = type != androidx.car.app.connection.CarConnection.CONNECTION_TYPE_NOT_CONNECTED
-        if (now != inCar) {
-            inCar = now
+        if (now != carConnected) {
+            carConnected = now
+            if (::exoPlayer.isInitialized) applyAudioFocus()
+        }
+        // The driver's row of buttons is the held-back car rework's alone.
+        val shown = Unreleased.AUTO_REWORK && now
+        if (shown != inCar) {
+            inCar = shown
             if (::mediaSession.isInitialized) updateNotification()
         }
+    }
+
+    /**
+     * Audio focus as Let other apps play at the same time asks ([sharesFocus]), except while a car is connected: Android
+     * Auto sends the car only the sound of the app holding focus, and with the setting on a 0.13.5 user's car stayed silent
+     * while the phone said it played (mail of 13 Dec 2026). Shown on the desktop head unit: without focus the car never got
+     * an audio stream, with it the head unit's "Audio start". The same attributes, so only the flag flips: no gap.
+     */
+    private fun applyAudioFocus() {
+        exoPlayer.setAudioAttributes(musicAudioAttributes, !sharesFocus || carConnected)
     }
 
     // Player components
@@ -1118,6 +1145,8 @@ class MusicService : MediaLibraryService(),
         private set
     /** The two buttons picked for the phone's media controls. Read and written on the main thread. */
     private var mediaControlButtons = MediaControlButtons.DEFAULT
+    /** The notification's row as the listener laid it out, or null for the two picked. Read and written on the main thread. */
+    private var notificationLayout: NotificationLayout? = null
     private val isNetworkConnected = MutableStateFlow(true)
 
     lateinit var sleepTimer: SleepTimer
@@ -1555,6 +1584,10 @@ class MusicService : MediaLibraryService(),
             .setMediaSourceFactory(DefaultMediaSourceFactory(playerSource, seekableMp3Extractors()))
             // media3's analytics, told each queued period once: a period listed twice closed the app (#102, #103).
             .setAnalyticsCollector(UniqueQueueAnalytics())
+            // No playback metrics for Android itself (MediaMetricsManager, Android 12 and up). The app never reads them, and
+            // their listener keeps its own media3 session bookkeeping, which throws on events in an order it doesn't expect
+            // and closed the app mid-song (#437), the same way the play-time counter did before GuardedPlaybackStats.
+            .setUsePlatformDiagnostics(false)
             .setRenderersFactory(createRenderersFactory(isGaplessOffloadAllowed))
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(PlayerWakeMode.initial(mayHoldWakeLock))
@@ -1569,8 +1602,8 @@ class MusicService : MediaLibraryService(),
                 // has to, because the player is built once per service and the service outlives
                 // every visit to the settings screen: it is created when the interface starts and
                 // then held up by its own MediaController, so nothing short of the process dying
-                // ever builds another one.
-                !dataStore.get(ShareAudioFocusKey, false)
+                // ever builds another one. No car is known yet: the car watch below takes focus if one is.
+                !dataStore.get(ShareAudioFocusKey, false).also { sharesFocus = it }
             )
             .setSeekBackIncrementMs(5000)
             .setSeekForwardIncrementMs(5000)
@@ -1785,8 +1818,9 @@ class MusicService : MediaLibraryService(),
             .build()
         leftSession = WeakReference(mediaSession)
 
-        // In a car the player's row of buttons is laid out for a driver (MediaControlButtons.CAR).
-        if (Unreleased.AUTO_REWORK) carType.observeForever(carWatch)
+        // In a car the player takes audio focus, in every build (applyAudioFocus), and with the car rework its row of
+        // buttons is laid out for a driver (MediaControlButtons.CAR).
+        carType.observeForever(carWatch)
 
         activePlayer.repeatMode = dataStore.get(RepeatModeKey, REPEAT_MODE_OFF)
 
@@ -1842,7 +1876,13 @@ class MusicService : MediaLibraryService(),
                 mediaControlButtons = buttons
                 updateNotification()
             }
-
+        notificationLayout = NotificationLayouts.read(dataStore[MediaControlLayoutKey])
+        dataStore.data.map { NotificationLayouts.read(it[MediaControlLayoutKey]) }.distinctUntilChanged()
+            .collect(scope) { layout ->
+                if (layout == notificationLayout) return@collect
+                notificationLayout = layout
+                updateNotification()
+            }
         currentSong.collect(scope) {
             updateNotification()
         }
@@ -2308,7 +2348,8 @@ class MusicService : MediaLibraryService(),
                 .distinctUntilChanged()
                 .collectLatest(scope) { share ->
                     withContext(Dispatchers.Main) {
-                        exoPlayer.setAudioAttributes(musicAudioAttributes, !share)
+                        sharesFocus = share
+                        applyAudioFocus()
                     }
                 }
 
@@ -4037,6 +4078,10 @@ class MusicService : MediaLibraryService(),
                 if (forPlayer) resolvingSongs.merge(mediaId, -1) { a, b -> (a + b).takeIf { it > 0 } }
             }
             if (forPlayer) streamedSongs[mediaId] = resolved is ResolvedSong.KnownStream || resolved is ResolvedSong.NewStream
+            // Where the song is read from, for its error: a download the player cannot read is a damaged one (#327).
+            if (forPlayer) playedFrom[mediaId] = DamagedDownload.sourceOf(resolved) {
+                downloadCache.holdsFrom(mediaId, dataSpec.position, if (dataSpec.length >= 0) dataSpec.length else 1)
+            }
             when (resolved) {
                 is ResolvedSong.LocalFile -> dataSpec.withUri(resolved.file.toUri())
                 is ResolvedSong.Downloaded -> dataSpec.buildUpon().setUri(resolved.file.uri)
@@ -4074,6 +4119,17 @@ class MusicService : MediaLibraryService(),
      */
     private val streamedSongs = ConcurrentHashMap<String, Boolean>()
     private val resolvingSongs = ConcurrentHashMap<String, Int>()
+
+    /** Where the player last read each of its songs from: see [isDamagedDownload]. */
+    private val playedFrom = ConcurrentHashMap<String, DamagedDownload.Source>()
+
+    /**
+     * Whether [error] on [mediaId] is a damaged download: the player read the song from its download, which has landed,
+     * and could not read it (DamagedDownload, #327). The error screen then says so, with Download again, and so does the
+     * toast. Nothing is removed here: only that button's tap removes the download.
+     */
+    fun isDamagedDownload(mediaId: String?, error: PlaybackException): Boolean =
+        mediaId != null && DamagedDownload.isIt(playedFrom[mediaId], downloadUtil.isDownloaded(mediaId), error)
 
     inner class SongResolver(private val addresses: StreamAddresses = StreamAddresses()) {
         /**
@@ -4224,10 +4280,11 @@ class MusicService : MediaLibraryService(),
             }
             // A song's start on an Opus stream kept from before this phone's Opus decoder failed: not
             // taken, so that the song is fetched again in AAC, as every song is now (#381, DecoderDeath).
+            // The same for an AAC one once its AAC decoder failed and Opus comes first (#478).
             // Further in, the player reads on in the encoding it has bytes of.
-            val keptOpus = position == 0L && DecoderDeath.refetches(formats[mediaId]?.mimeType)
-            if (keptOpus && known != null) Log.i(TAG, "$said: remote song (the address kept is Opus, which this phone's decoder failed on: fetched again)")
-            known?.takeIf { !staleQuality && !notTheDownloads && !keptOpus }?.let { address ->
+            val keptFailedFormat = position == 0L && DecoderDeath.refetches(formats[mediaId]?.mimeType)
+            if (keptFailedFormat && known != null) Log.i(TAG, "$said: remote song (the address kept is in a format this phone's decoder failed on: fetched again)")
+            known?.takeIf { !staleQuality && !notTheDownloads && !keptFailedFormat }?.let { address ->
                 formats[mediaId]?.let { format ->
                     Log.i(TAG, "$said: remote song (temp cache)")
                     recoverWhenPlaying(mediaId, null)
@@ -4237,7 +4294,7 @@ class MusicService : MediaLibraryService(),
             // Read ahead over SABR and held from here, its address forgotten since: a change of
             // network forgets them all, and the song needs no network to play. The start of the
             // format the player was given, whose file the bytes are. See SabrAhead.
-            formats[mediaId]?.takeIf { !staleQuality && !notTheDownloads && !keptOpus }?.let { format ->
+            formats[mediaId]?.takeIf { !staleQuality && !notTheDownloads && !keptFailedFormat }?.let { format ->
                 SabrStarts.heldAt(mediaId, position, format.itag, format.lastModified)?.let { address ->
                     Log.i(TAG, "$said: remote song (held, read ahead over SABR)")
                     return ResolvedSong.KnownStream(address, format)
@@ -4309,6 +4366,14 @@ class MusicService : MediaLibraryService(),
                     else withinResolveTime(context = wish) { standIns.playbackData(mediaId, askedAgain = askedAgain) }
                 } catch (e: StepTimedOut) {
                     Log.w(TAG, "$said: [$mediaId] no stream within ${StepLog.limit(e.ms)}, given up as a timeout")
+                    // The routes asked last for the song were at the end of a walk that ran out of
+                    // time, and on a slow network never reached: every try after it asked the same
+                    // clients first and ran out the same way, while the route that had served the
+                    // song waited at the back (#471). The next try asks them in their place.
+                    if (wish.avoid.isNotEmpty()) {
+                        songRoutes.askInPlace(mediaId, wish.avoid)
+                        Log.i(TAG, "$said: [$mediaId] ran out of time with ${wish.avoid.sorted().joinToString(" ")} asked last: the next try asks them in their place")
+                    }
                     Result.failure(e)
                 }
             }.getOrElse { throwable ->
@@ -4814,7 +4879,12 @@ class MusicService : MediaLibraryService(),
                         .let { withAutomix(it) }
                         .let { LevelTapAudioSink(it, levelTap) }
                 }
-            }.setEnableAudioFloatOutput(highPrecisionAudio)
+            }
+                // A decoder that fails to start hands the song to the phone's next one for the
+                // format, as in the full app, rather than stopping it. One that fails once started
+                // is DecoderDeath's (#381, #478).
+                .setEnableDecoderFallback(true)
+                .setEnableAudioFloatOutput(highPrecisionAudio)
         }
     }
 
@@ -5626,6 +5696,17 @@ class MusicService : MediaLibraryService(),
      * show more. See [MediaControlButtons].
      */
     fun updateNotification() {
+        // A row the listener laid out (NotificationLayout), outside a car: each button in its place, as button
+        // preferences. Without one, today's buttons below, sent exactly as before.
+        val row = notificationLayout?.takeUnless { inCar }
+        if (row != null) {
+            val layout = notificationRow(row)
+            if (layout == sentLayout) return
+            sentLayout = layout
+            mediaSession.setMediaButtonPreferences(layout)
+            sentPreferences = true
+            return
+        }
         // Shuffle and repeat are the room's while this phone only listens in one (RoomSessionCommands).
         val buttons = RoomSessionCommands.buttons(
             if (inCar) MediaControlButtons.CAR else MediaControlButtons.layout(mediaControlButtons), roomLocksSession,
@@ -5638,6 +5719,12 @@ class MusicService : MediaLibraryService(),
         // contentViews", a ConcurrentModificationException in the system's own drawing).
         if (layout == sentLayout) return
         sentLayout = layout
+        // Back from a layout of one's own (Reset, or a car): media3 lets button preferences, once sent, win over a
+        // custom layout in every controller and in the system's session, so they are taken back first.
+        if (sentPreferences) {
+            mediaSession.setMediaButtonPreferences(emptyList())
+            sentPreferences = false
+        }
         mediaSession.setCustomLayout(layout)
     }
 
@@ -5683,7 +5770,36 @@ class MusicService : MediaLibraryService(),
     /** The buttons last sent to the session by [updateNotification]. */
     private var sentLayout: List<CommandButton>? = null
 
-    private fun mediaControlButton(button: MediaControlButton): CommandButton {
+    /** Whether [updateNotification] last sent a row the listener laid out, as button preferences. */
+    private var sentPreferences = false
+
+    /**
+     * A row the listener laid out, each button in its place. Previous and next are the player's own commands
+     * (setPlayerCommand), never a command of ours: media3 then keeps them out of the system session's own buttons, so the
+     * session still says it can skip (to a watch, another app's controls, a car), the system draws its own previous and
+     * next, and a listening room's lock takes them away as it takes every player command (RoomSessionCommands). A button
+     * put in their place takes it, which is what the row is for; shuffle and repeat are the room's there too.
+     */
+    private fun notificationRow(row: NotificationLayout): List<CommandButton> {
+        val shown = RoomSessionCommands.buttons(listOfNotNull(row.back, row.forward) + row.end, roomLocksSession)
+        return buildList {
+            if (row.back == null) add(skipButton(previous = true))
+            else if (row.back in shown) add(mediaControlButton(row.back, CommandButton.SLOT_BACK))
+            if (row.forward == null) add(skipButton(previous = false))
+            else if (row.forward in shown) add(mediaControlButton(row.forward, CommandButton.SLOT_FORWARD))
+            row.end.filter { it in shown }.forEach { add(mediaControlButton(it, CommandButton.SLOT_OVERFLOW)) }
+        }
+    }
+
+    /** Previous or next in their own place of a row the listener laid out: the player's command, named as the player names it. */
+    private fun skipButton(previous: Boolean): CommandButton =
+        CommandButton.Builder(if (previous) CommandButton.ICON_PREVIOUS else CommandButton.ICON_NEXT)
+            .setPlayerCommand(if (previous) Player.COMMAND_SEEK_TO_PREVIOUS else Player.COMMAND_SEEK_TO_NEXT)
+            .setDisplayName(getString(if (previous) R.string.widget_previous else R.string.widget_next))
+            .setSlots(if (previous) CommandButton.SLOT_BACK else CommandButton.SLOT_FORWARD)
+            .build()
+
+    private fun mediaControlButton(button: MediaControlButton, slot: Int? = null): CommandButton {
         val song = currentSong.value
         // Semantic icons rather than our own drawables, for every one of these.
         //
@@ -5696,7 +5812,7 @@ class MusicService : MediaLibraryService(),
         //
         // A button that is not enabled is left out of the system controls altogether, and the one
         // after it moves up into its place.
-        return when (button) {
+        val builder = when (button) {
             // The label reads the same thing the icon does. It used to read the queue's shuffled
             // flag while the icon read the player's, and this button calls toggleShuffleMode,
             // which sets player.shuffleModeEnabled and never touches the queue. So pressing it
@@ -5705,7 +5821,6 @@ class MusicService : MediaLibraryService(),
                 CommandButton.Builder(if (activePlayer.shuffleModeEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF)
                     .setDisplayName(getString(if (activePlayer.shuffleModeEnabled) R.string.action_shuffle_off else R.string.action_shuffle_on))
                     .setSessionCommand(CommandToggleShuffle)
-                    .build()
 
             MediaControlButton.REPEAT ->
                 CommandButton.Builder(
@@ -5738,21 +5853,18 @@ class MusicService : MediaLibraryService(),
                         )
                     )
                     .setSessionCommand(CommandToggleRepeatMode)
-                    .build()
 
             MediaControlButton.LIKE ->
                 CommandButton.Builder(if (song?.song?.liked == true) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
                     .setDisplayName(getString(if (song?.song?.liked == true) R.string.action_remove_like else R.string.action_like))
                     .setSessionCommand(CommandToggleLike)
                     .setEnabled(song != null)
-                    .build()
 
             MediaControlButton.RADIO ->
                 CommandButton.Builder(CommandButton.ICON_RADIO)
                     .setDisplayName(getString(R.string.start_radio))
                     .setSessionCommand(CommandToggleStartRadio)
                     .setEnabled(song != null)
-                    .build()
 
             // A plus that turns into a tick, as the add button does in other players. Off for a
             // local file: it is in the library because it is on the phone, and the player's own
@@ -5764,7 +5876,6 @@ class MusicService : MediaLibraryService(),
                     .setDisplayName(getString(if (song?.song?.inLibrary != null) R.string.remove_from_library else R.string.add_to_library))
                     .setSessionCommand(CommandToggleLibrary)
                     .setEnabled(song != null && !song.song.isLocal)
-                    .build()
 
             // YouTube Music's thumbs down (Unreleased.DISLIKE): filled for a song kept from playing that
             // was picked anyway, where a tap lifts it. Off for a local file, which YouTube cannot hear;
@@ -5775,9 +5886,11 @@ class MusicService : MediaLibraryService(),
                     .setDisplayName(getString(if (held) R.string.menu_dislike_lift else R.string.menu_dislike))
                     .setSessionCommand(CommandToggleDislike)
                     .setEnabled(Unreleased.DISLIKE && song != null && !song.song.isLocal)
-                    .build()
             }
         }
+        // A place in a row the listener laid out (notificationRow); none for today's, which media3 places.
+        if (slot != null) builder.setSlots(slot)
+        return builder.build()
     }
 
     /**
@@ -6120,6 +6233,13 @@ class MusicService : MediaLibraryService(),
                 player.prepare()
                 return
             }
+            // The same the other way (#478: c2.android.aac.decoder refused every song's start on a
+            // TECNO): the song goes on in Opus, while no Opus decoder has failed in this run.
+            if (DecoderDeath.goesOnInOpus(failedId, error, refetchable)) {
+                Log.w(TAG, StepLog.decoderDied(failedId, DecoderDeath.decoderOf(error), player.currentPosition, failed = "AAC", goesOnIn = "Opus"))
+                player.prepare()
+                return
+            }
         }
         // What failed was the song's cached copy, and it is gone: the song goes on from where it
         // stopped, read from YouTube, instead of ending on an error that will not come again.
@@ -6197,12 +6317,19 @@ class MusicService : MediaLibraryService(),
         // says what is the matter. Signed in, a sign-in is not what is asked, and the words of a
         // connection turned away are the ones that fit.
         val signInWanted = !gaveUp && !turnedAway && !gone && YTPlayerUtils.isSignInWanted(error)
+        // A song private to the account, which the app cannot play (#400, where it read "Unknown error").
+        val privateSong = !gaveUp && !turnedAway && !gone && !signInWanted && YTPlayerUtils.isPrivateSong(error)
+        // A download the player cannot read, which only Download again on the error screen mends (#327, where the raw
+        // line said none of the player's extractors could read the stream). Said, never removed from here.
+        val damagedDownload = !gaveUp && !turnedAway && !gone && !signInWanted && !privateSong && isDamagedDownload(failedId, error)
         Toaster.show(
             this@MusicService,
             if (gaveUp) getString(R.string.error_youtube_not_answering)
             else if (turnedAway) getString(R.string.error_connection_turned_away)
             else if (gone) getString(R.string.err_song_unavailable)
             else if (signInWanted) getString(if (WhyStopped.signedIn(YouTube.cookie)) R.string.error_connection_turned_away else R.string.error_sign_in_wanted)
+            else if (privateSong) getString(R.string.error_private_song)
+            else if (damagedDownload) getString(R.string.err_download_damaged)
             else ErrorText.withoutAddresses("plr: ${error.message} (${error.errorCode}): ${error.cause?.message ?: ""} "),
             Toast.LENGTH_LONG
         )
@@ -7721,10 +7848,15 @@ class MusicService : MediaLibraryService(),
     }
 
 
-    /** A media button started this service with nothing running, and nothing has been decided yet ([MediaButtonStart]). */
+    /**
+     * A media button started this service with nothing running, and nothing has been decided yet ([MediaButtonStart]).
+     * Written on the main thread and read by the side look from its own ([mediaButtonSideLook]), as is the next.
+     */
+    @Volatile
     private var mediaButtonPending = false
 
     /** The plain notification is up, holding the foreground for a media button's start. */
+    @Volatile
     private var holdingForMediaButton = false
 
     /** The uptime Android's time for the start owed began at, when known: for the steps of Report a problem. */
@@ -7755,6 +7887,13 @@ class MusicService : MediaLibraryService(),
 
     private val mediaButtonHandler = Handler(Looper.getMainLooper())
 
+    /**
+     * The side look's thread ([mediaButtonSideLook]), started by the first media button start that needs one and ended
+     * with the service: a thread of its own, so the look is taken when the main thread is held.
+     */
+    private val sideLookThread = lazy { HandlerThread("MediaButtonSideLook", android.os.Process.THREAD_PRIORITY_FOREGROUND).apply { start() } }
+    private val sideLookHandler by lazy { Handler(sideLookThread.value.looper) }
+
     /** A resumption media3 asked for is being read (MediaLibrarySessionCallback). */
     @Volatile
     var resumptionRunning = false
@@ -7778,6 +7917,9 @@ class MusicService : MediaLibraryService(),
      * Android's time left is held at once, since the guard's look could come too late
      * ([MediaButtonStart.tooLateToWait], his call of 21 Nov 2026: a stop beats a crash).
      *
+     * Every look runs on the main thread, so the guard's is taken once more from a thread of its
+     * own, 2 s before Android's limit, for a main thread held past it ([mediaButtonSideLook], #414).
+     *
      * [handedAt] is when the app handed Android this start, if it did (MediaButtonStart.markHanded):
      * Android's time runs from there, not from the process's start.
      */
@@ -7796,6 +7938,7 @@ class MusicService : MediaLibraryService(),
         holdingForMediaButton = false
         mediaButtonHandler.removeCallbacks(mediaButtonLetGo)
         mediaButtonHandler.removeCallbacks(mediaButtonEarlyLook)
+        sideLookHandler.removeCallbacks(mediaButtonSideLook)
         val sinceStart = MediaButtonStart.sinceStart(handedAt, firstStart, processStartedAt, createdAt, SystemClock.uptimeMillis())
         if (MediaButtonStart.tooLateToWait(Build.VERSION.SDK_INT, sinceStart)) {
             Log.i(TAG, "Media button start: ${sinceStart}ms of Android's ${MediaButtonStart.limitMs(Build.VERSION.SDK_INT)}ms already gone, so the foreground is held at once")
@@ -7806,6 +7949,8 @@ class MusicService : MediaLibraryService(),
         mediaButtonHandler.postDelayed(mediaButtonGuard, MediaButtonStart.guardDelayMs(Build.VERSION.SDK_INT, held, sinceStart))
         // A press that plays nothing is met as soon as that is known: Android may stop the service before the guard looks.
         if (!held) mediaButtonHandler.postDelayed(mediaButtonEarlyLook, MediaButtonStart.EARLY_LOOK_MS)
+        // And the guard's look once more, off the main thread, in case that thread is held past it (#414).
+        if (!held) sideLookHandler.postDelayed(mediaButtonSideLook, MediaButtonStart.sideLookDelayMs(Build.VERSION.SDK_INT, sinceStart))
     }
 
     /**
@@ -7823,6 +7968,22 @@ class MusicService : MediaLibraryService(),
                 MediaButtonStart.EarlyLook.MEET -> meetPressThatPlaysNothing()
             }
         }
+    }
+
+    /**
+     * The guard's look ([mediaButtonGuard]) once more, from a thread of its own, 2 s before Android's limit
+     * ([MediaButtonStart.sideLookDelayMs]). With the main thread free the start is settled by then, and this does
+     * nothing. With the main thread held past the guard's look, nothing else could meet the start in time (#414: held
+     * from the saved queue's arrival until past Android's 30 s, on a Xiaomi with Android 16), so the plain notification
+     * goes up here as the guard puts it up, under media3's id, and the guard carries on from it once the main thread
+     * runs again: media3's own notification replaces it for a song that plays, and it goes, with the service, when
+     * there is nothing to play. Read here: only what the main thread writes as it settles the start, and Android's own
+     * record of the service. The music is the main thread's alone.
+     */
+    private val mediaButtonSideLook = Runnable {
+        if (!mediaButtonPending || destroyed || holdingForMediaButton || foregroundNow()) return@Runnable
+        Log.w(TAG, "Media button start: the main thread has not looked ${owedFor()?.let { "by ${it}ms of Android's ${MediaButtonStart.limitMs(Build.VERSION.SDK_INT)}ms" } ?: "in time"}, so the plain notification goes up from another thread")
+        if (holdForeground()) ReportTrail.thisRun.owedStart(ReportTrail.Owed.MAIN_THREAD_LATE, owedFor())
     }
 
     /**
@@ -8237,6 +8398,8 @@ class MusicService : MediaLibraryService(),
         // way it can find out the service is gone before touching the queue board or the player.
         destroyed = true
         mediaButtonHandler.removeCallbacksAndMessages(null)
+        // The side look's thread ends with the service, and a look not taken yet with it.
+        if (sideLookThread.isInitialized()) sideLookThread.value.quitSafely()
         // The player lets go of its songs with the service: a move held for one of them is made now.
         if (::downloadUtil.isInitialized) runCatching { downloadUtil.playerHas(emptySet()) }
         // Back on the phone before anything is saved or released: the queue then saves the
@@ -8244,7 +8407,7 @@ class MusicService : MediaLibraryService(),
         castSession?.release()
         castSession = null
         automix?.release()
-        if (Unreleased.AUTO_REWORK) carType.removeObserver(carWatch)
+        carType.removeObserver(carWatch)
         headTracking.stop(glideHome = false)
         proximityVolume.stop()
         isRunning = false

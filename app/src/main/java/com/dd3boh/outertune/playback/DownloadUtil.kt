@@ -1,6 +1,7 @@
 package com.dd3boh.outertune.playback
 
 import com.dd3boh.outertune.ui.player.ART_PREVIEW_PX
+import com.dd3boh.outertune.utils.NotSaved
 import com.dd3boh.outertune.utils.DownloadCovers
 import com.dd3boh.outertune.ui.utils.resize
 import android.content.Context
@@ -76,6 +77,7 @@ import com.dd3boh.outertune.playback.downloadManager.ExportSources
 import com.dd3boh.outertune.playback.downloadManager.FileRemoval
 import com.dd3boh.outertune.playback.downloadManager.OnceInAWhile
 import com.dd3boh.outertune.playback.downloadManager.HeldWhilePlaying
+import com.dd3boh.outertune.playback.downloadManager.OwedMoves
 import com.dd3boh.outertune.playback.downloadManager.MoveNotice
 import com.dd3boh.outertune.playback.downloadManager.SkipReason
 import com.dd3boh.outertune.playback.downloadManager.SourceCodec
@@ -207,6 +209,9 @@ class DownloadUtil @Inject constructor(
      * the manager is built.
      */
     private val inPlay = HeldWhilePlaying()
+
+    /** The downloads that still owe a move into the folder, kept for the next start if the app is closed first (#453). */
+    private val owedMoves = OwedMoves(java.io.File(context.filesDir, "downloads-owed-a-move.txt"))
     private var lastResolveAt = 0L
     private val dataSourceFactory = ResolvingDataSource.Factory(
         // The song cache is read here, never written: a song it holds whole is copied from it (see
@@ -1186,6 +1191,28 @@ class DownloadUtil @Inject constructor(
         }
     }
 
+    /**
+     * Download again, the way out of a damaged download on the player's error (DamagedDownload, #327), and only on the
+     * person's tap there. The download is removed the one way Remove download removes it ([removeDownload]: a file in a
+     * download folder goes only when DownloadOwnership proves it InterTune's, and the toast says why one stays). Once the
+     * removal has reached [downloads], the song is downloaded again the usual way ([download]): asked before, it was
+     * still counted as downloaded and nothing was fetched. Once the new download is under way, its old bytes gone (media3
+     * starts it again only after its removal is done), [then]. A download that stays is never fetched again over it, and
+     * [then] is not called.
+     */
+    fun downloadAgain(song: MediaMetadata, then: () -> Unit = {}) {
+        CoroutineScope(Dispatchers.Main).launch {
+            val again = DamagedDownload.again(
+                remove = { removeDownload(song.id) },
+                removed = { withTimeoutOrNull(AGAIN_WAIT_MS) { downloads.first { song.id !in it } } != null },
+                download = { download(song) },
+                underWay = { withTimeoutOrNull(AGAIN_WAIT_MS) { downloads.first { song.id in it } } != null },
+                then = then,
+            )
+            Log.i(TAG, if (again) "Download again: ${song.id} removed and downloaded again" else "Download again: the download of ${song.id} stays, it is not fetched again")
+        }
+    }
+
 // Deletes from custom dl
 
     fun delete(song: PlaylistSong) = deleteSong(song.song.id)
@@ -1205,7 +1232,7 @@ class DownloadUtil @Inject constructor(
     // caller returns at once.
     private val readOnlyNote = OnceInAWhile(10_000)
 
-    /** Said once for a burst of removals of files the app did not write (FileRemoval.NOT_OURS, #348). */
+    /** Said once for a burst of removals of files the app cannot prove it wrote, as they are (FileRemoval.NOT_OURS, #348). */
     private val notOursNote = OnceInAWhile(10_000)
 
     private fun deleteSong(id: String) {
@@ -1222,8 +1249,8 @@ class DownloadUtil @Inject constructor(
             if (removal == FileRemoval.READ_ONLY && readOnlyNote.due(System.currentTimeMillis())) {
                 withContext(Dispatchers.Main) { Toaster.show(context, R.string.remove_download_read_only, Toast.LENGTH_LONG) }
             }
-            // A file the app did not write stays, whatever is asked (#348): the person is told it is theirs, once for
-            // a whole album's removal, and the song stays listed with its file.
+            // A file the app cannot prove it wrote, and still as it wrote it, stays, whatever is asked (#348): the person is
+            // told it stays and where to delete it, once for a whole album's removal, and the song stays listed with its file.
             if (removal == FileRemoval.NOT_OURS && notOursNote.due(System.currentTimeMillis())) {
                 withContext(Dispatchers.Main) { Toaster.show(context, R.string.remove_download_not_ours, Toast.LENGTH_LONG) }
             }
@@ -1338,6 +1365,8 @@ class DownloadUtil @Inject constructor(
 
             // copy all completed downloads
             val completed = downloadedSongs.filter { it.value.state == Download.STATE_COMPLETED && (only == null || it.key in only) }
+            // Asked for and no longer a finished download (removed, or never done): nothing is owed for it.
+            if (only != null) owedMoves.settled(only - completed.keys)
             // Not a song the player has open: its file would change under it. It goes once it is let go (playerHas).
             val movable = inPlay.movableNow(completed.keys)
             held = completed.size - movable.size
@@ -1372,6 +1401,7 @@ class DownloadUtil @Inject constructor(
                 // removal drops its copy (removedSinceAsked).
                 if (s.key in removedSinceAsked) {
                     removedCount++
+                    owedMoves.settled(listOf(s.key))
                     Log.i(TAG, "The download of ${s.key} was removed: it does not go into the folder")
                     return@forEach
                 }
@@ -1435,12 +1465,16 @@ class DownloadUtil @Inject constructor(
                     FolderMove.REMOVED
                 }
                 when (moved) {
-                    FolderMove.MOVED -> movedCount++
+                    FolderMove.MOVED -> {
+                        movedCount++
+                        owedMoves.settled(listOf(s.key))
+                    }
                     FolderMove.NOT_WRITTEN -> Log.w(TAG, "Could not migrate ${s.key}, its download stays in the app")
                     FolderMove.NO_PATH -> Log.w(TAG, "The folder's file of ${s.key} has no path on the phone, its download stays in the app as well")
                     FolderMove.NOT_RECORDED -> Log.w(TAG, "Could not record the folder's file of ${s.key}, its download stays in the app as well")
                     FolderMove.REMOVED -> {
                         removedCount++
+                        owedMoves.settled(listOf(s.key))
                         Log.i(TAG, "The download of ${s.key} was removed while it moved: nothing of it stays in the folder")
                     }
                 }
@@ -1724,6 +1758,28 @@ class DownloadUtil @Inject constructor(
         return count
     }
 
+    /**
+     * The moves into the folder an earlier run still owed (OwedMoves, #453), made now and quietly, as the move after a
+     * download is: a song the player has open again goes once it is let go. With no folder set nothing is owed: the songs
+     * stay inside the app, where the person chose to have them.
+     */
+    private suspend fun moveOwed() {
+        if (owedMoves.all().isEmpty()) return
+        // Not before the player has said what it has open: the song it plays again as the app comes back may be one of
+        // them, read from inside the app, and it waits until it is let go (HeldWhilePlaying). A player that says nothing
+        // for a minute has nothing open.
+        val until = SystemClock.elapsedRealtime() + PLAYER_HEARD_WAIT_MS
+        while (!inPlay.heard && SystemClock.elapsedRealtime() < until) delay(1_000)
+        val owed = owedMoves.all()
+        if (owed.isEmpty()) return
+        if (context.dataStore.get(DownloadPathKey, "").isEmpty()) {
+            owedMoves.settled(owed)
+            return
+        }
+        Log.i(TAG, "${owed.size} downloads an earlier run left inside the app go into the folder now")
+        migrateDownloads(quiet = true, only = owed)
+    }
+
     /** Whether this start of the app has said already that the download folder does not open. */
     private val folderNoticeGiven = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -1968,6 +2024,9 @@ class DownloadUtil @Inject constructor(
          */
         private const val OPEN_SONG_WAIT_MS = 3 * 60_000L
 
+        /** How long the moves an earlier run owed wait for the player to say what it has open (moveOwed). */
+        private const val PLAYER_HEARD_WAIT_MS = 60_000L
+
         /**
          * How long Remove download waits for the song's removal to reach the map before it asks
          * whether the cover is still shown: a bulk removal of a few hundred songs in the download
@@ -1975,6 +2034,12 @@ class DownloadUtil @Inject constructor(
          * and the cover stays.
          */
         private const val COVER_WAIT_MS = 120_000L
+
+        /**
+         * How long Download again waits for the removal to reach the map, then for the new download to be under way
+         * (downloadAgain). A removal that never reaches it is a download that stays, and is not fetched again.
+         */
+        private const val AGAIN_WAIT_MS = 20_000L
 
         /** What the liked catch up remembers between syncs, in the app's own files: LikedCatchUpMemory. */
         private const val LIKED_CATCH_UP_FILE = "liked-catch-up.txt"
@@ -2013,6 +2078,11 @@ class DownloadUtil @Inject constructor(
                 recordedUntilListed.listed()
                 // Open whatever happened: a player waiting on it gives up at once from now on.
                 firstListing.countDown()
+            }
+            // What an earlier run left inside the app on its way to the folder goes now (#453), on a job of its own: it
+            // waits for the player to say what it has open.
+            CoroutineScope(dlCoroutine).launch {
+                runCatching { moveOwed() }.onFailure { Log.w(TAG, "Could not make the moves an earlier run owed", it) }
             }
             // The extra copies a name clash left in the folder: the card on Downloaded songs says so (DownloadCopiesCleanup).
             if (Unreleased.DOWNLOAD_COPIES_CLEANUP) {
@@ -2070,6 +2140,9 @@ class DownloadUtil @Inject constructor(
                     if (download.state == Download.STATE_COMPLETED) {
                         finishedSinceMove += download.request.id
                         keepCoverForOffline(download.request.id)
+                        // Kept on the phone until it has moved: the move waits for the batch, and for the player to let
+                        // the song go, and an app closed meanwhile forgot it (#453).
+                        owedMoves.owe(download.request.id)
                         // The song is kept once: a copy in the song cache, from playing it before,
                         // goes once the download cache holds the song whole (KeptOnce).
                         dropSongCacheCopyOnceDownloaded(download.request.id)
@@ -2125,12 +2198,20 @@ class DownloadUtil @Inject constructor(
                     }
 
                     CoroutineScope(Dispatchers.IO).launch {
-                        if (download.state == Download.STATE_COMPLETED) {
-                            val updateTime =
-                                Instant.ofEpochMilli(download.updateTimeMs).atZone(ZoneOffset.UTC).toLocalDateTime()
-                            database.updateDownloadStatus(download.request.id, updateTime)
-                        } else {
-                            database.updateDownloadStatus(download.request.id, null)
+                        // A phone with its storage full refuses the write, and thrown here it closed the app (#462):
+                        // said in the app's own words instead (NotSaved).
+                        try {
+                            if (download.state == Download.STATE_COMPLETED) {
+                                val updateTime =
+                                    Instant.ofEpochMilli(download.updateTimeMs).atZone(ZoneOffset.UTC).toLocalDateTime()
+                                database.updateDownloadStatus(download.request.id, updateTime)
+                            } else {
+                                database.updateDownloadStatus(download.request.id, null)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            NotSaved.say(context, e)
                         }
                     }
 

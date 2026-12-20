@@ -72,6 +72,26 @@ object StepLog {
 
     fun lateAnswer(videoId: String, client: String, status: Int): String = "[$videoId] $client late HEAD $status"
 
+    /**
+     * A web client's address refused on HEAD and past 512 KB, read at its start as well ([start],
+     * null when no answer came), with [token] (Pot's words) [at] ("at once", "after 6 s"). Served
+     * at the start and refused past 512 KB is YouTube's cap on a stream whose po token it does not
+     * take; refused at the start too is the address itself, a signature or n solved wrong or a
+     * client refused. On 8 Dec 2026 the Dell's emulator logged only the refusals, and the two
+     * could not be told apart (experiments/features/web-403-1208):
+     * "[id] [WEB_REMIX] its first 16 bytes got 206 with no token, at once: the address is right, refused past 512 KB for want of a token YouTube takes".
+     */
+    fun firstBytes(videoId: String, client: String, start: Int?, past: Int?, token: String, at: String): String {
+        val meaning = when {
+            start == null -> null
+            StreamCheck.accept(start) && past != null && !StreamCheck.accept(past) ->
+                "the address is right, refused past 512 KB for want of a token YouTube takes"
+            !StreamCheck.accept(start) -> "the address itself is refused"
+            else -> null
+        }
+        return "[$videoId] [$client] its first 16 bytes got ${start ?: "no answer"} with $token, $at" + (meaning?.let { ": $it" } ?: "")
+    }
+
     fun slowNetwork(videoId: String, capMs: Long): String =
         "[$videoId] slow network: /player limit ${limit(capMs)} for the rest of this walk"
 
@@ -97,10 +117,13 @@ object StepLog {
     fun gaveUp(videoId: String, tries: Int, reason: String): String =
         "PLAYING: gave up on [$videoId] after $tries ${if (tries == 1) "try" else "tries"}: $reason"
 
-    /** The phone's Opus decoder failed on [videoId] at [positionMs], and the song goes on in AAC (#381, DecoderDeath). */
-    fun decoderDied(videoId: String, decoder: String?, positionMs: Long): String =
-        "PLAYING: [$videoId] the Opus decoder${decoder?.let { " $it" } ?: ""} failed at ${at(positionMs)}: " +
-            "the song goes on from there in AAC, which comes first for the rest of this run"
+    /**
+     * The phone's Opus decoder failed on [videoId] at [positionMs], and the song goes on in AAC
+     * (#381, DecoderDeath); or its AAC decoder, and the song goes on in Opus (#478).
+     */
+    fun decoderDied(videoId: String, decoder: String?, positionMs: Long, failed: String = "Opus", goesOnIn: String = "AAC"): String =
+        "PLAYING: [$videoId] the $failed decoder${decoder?.let { " $it" } ?: ""} failed at ${at(positionMs)}: " +
+            "the song goes on from there in $goesOnIn, which comes first for the rest of this run"
 
     fun rests(client: String, until: String, strikes: Int, why: String): String =
         "routes: $client rests until $until ($strikes ${if (strikes == 1) "strike" else "strikes"}: $why)"

@@ -16,6 +16,7 @@ import com.zionhuang.innertube.models.SongItem
 import com.zionhuang.innertube.models.Tabs
 import com.zionhuang.innertube.models.WatchEndpoint
 import com.zionhuang.innertube.models.WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_ATV
+import com.zionhuang.innertube.models.WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_PODCAST_EPISODE
 import com.zionhuang.innertube.models.YouTubeClient
 import com.zionhuang.innertube.models.YouTubeClient.Companion.ANDROID_VR_NO_AUTH
 import com.zionhuang.innertube.models.YouTubeClient.Companion.WEB
@@ -155,7 +156,14 @@ object YouTube {
     }
 
     suspend fun searchSummary(query: String): Result<SearchSummaryPage> = runCatching {
-        val response = innerTube.search(WEB_REMIX, query).body<SearchResponse>()
+        searchSummaryOf(innerTube.search(WEB_REMIX, query).body<SearchResponse>())
+    }
+
+    /** A kept answer of [searchSummary]'s read back as it reads it, for a test to parse YouTube's real answer offline. */
+    fun decodeSearchSummary(text: String): SearchSummaryPage =
+        searchSummaryOf(answerJson.decodeFromString<SearchResponse>(text))
+
+    private fun searchSummaryOf(response: SearchResponse): SearchSummaryPage {
         val sections = response.contents?.tabbedSearchResultsRenderer?.tabs?.firstOrNull()
             ?.tabRenderer?.content?.sectionListRenderer?.contents.orEmpty()
 
@@ -212,13 +220,23 @@ object YouTube {
             .groupBy { it.title }
             .map { (title, group) -> SearchSummary(title = title, items = group.flatMap { it.items }.distinctBy { it.id }) }
 
-        SearchSummaryPage(summaries = merged)
+        return SearchSummaryPage(summaries = merged)
     }
 
+    /**
+     * The kind each row of the flat answer is, as YouTube labels it ("Song •", "Video •", "Episode •"): a music video
+     * or an upload is a video and a podcast episode an episode, not a song. All of them were "Songs", so the section
+     * under that title held the uploads and episodes too ("sharp dressed man", 8 Dec 2026: three uploads right under
+     * the 2008 Remaster), and SongsFirst found no section of songs to put first.
+     */
     private fun groupSearchItemsByType(items: List<YTItem>): List<SearchSummary> =
         items.groupBy { item ->
             when (item) {
-                is SongItem -> "Songs"
+                is SongItem -> when {
+                    item.isVideoSong -> SearchSummary.VIDEOS
+                    item.musicVideoType == MUSIC_VIDEO_TYPE_PODCAST_EPISODE -> SearchSummary.EPISODES
+                    else -> SearchSummary.SONGS
+                }
                 is AlbumItem -> "Albums"
                 is ArtistItem -> "Artists"
                 is PlaylistItem -> "Playlists"
@@ -486,12 +504,23 @@ object YouTube {
             setLogin = true
         ).body<BrowseResponse>()
 
+        playlistPageOf(playlistId, response)
+    }
+
+    /** A kept answer of [playlist]'s read back as it reads it, for a test to parse YouTube's real answer offline. */
+    fun decodePlaylistPage(playlistId: String, text: String): PlaylistPage =
+        playlistPageOf(playlistId, answerJson.decodeFromString<BrowseResponse>(text))
+
+    private fun playlistPageOf(playlistId: String, response: BrowseResponse): PlaylistPage {
         val base = response.contents?.twoColumnBrowseResultsRenderer?.tabs?.firstOrNull()?.tabRenderer?.content?.sectionListRenderer?.contents?.firstOrNull()
         val header = base?.musicResponsiveHeaderRenderer ?: base?.musicEditablePlaylistDetailHeaderRenderer?.header?.musicResponsiveHeaderRenderer
 
         val editable = base?.musicEditablePlaylistDetailHeaderRenderer != null
 
-        PlaylistPage(
+        // Wherever the header's buttons put them, and in its newer form through frameworkUpdates (headerEndpoints).
+        val endpoints = PlaylistPage.headerEndpoints(header?.buttons, response.frameworkUpdates)
+
+        return PlaylistPage(
             playlist = PlaylistItem(
                 id = playlistId,
                 title = header?.title?.runs?.firstOrNull()?.text ?: "",
@@ -501,16 +530,11 @@ object YouTube {
                         id = it.navigationEndpoint?.browseEndpoint?.browseId
                     )
                 },
-                songCountText = header?.secondSubtitle?.runs?.firstOrNull()?.text,
+                songCountText = PageHelper.songCountIn(header?.secondSubtitle?.runs),
                 thumbnail = response.background?.musicThumbnailRenderer?.getThumbnailUrl(),
-                playEndpoint = header?.buttons?.getOrNull(1)?.musicPlayButtonRenderer
-                    ?.playNavigationEndpoint?.watchEndpoint,
-                shuffleEndpoint = header?.buttons?.getOrNull(2)?.menuRenderer?.items?.find {
-                    it.menuNavigationItemRenderer?.icon?.iconType == "MUSIC_SHUFFLE"
-                }?.menuNavigationItemRenderer?.navigationEndpoint?.watchPlaylistEndpoint,
-                radioEndpoint = header?.buttons?.getOrNull(2)?.menuRenderer?.items?.find {
-                    it.menuNavigationItemRenderer?.icon?.iconType == "MIX"
-                }?.menuNavigationItemRenderer?.navigationEndpoint?.watchPlaylistEndpoint,
+                playEndpoint = endpoints.play,
+                shuffleEndpoint = endpoints.shuffle,
+                radioEndpoint = endpoints.radio,
                 isEditable = editable
             ),
             songs = response.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer

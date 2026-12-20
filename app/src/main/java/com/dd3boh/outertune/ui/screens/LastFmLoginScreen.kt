@@ -30,12 +30,19 @@ import com.dd3boh.outertune.R
 import com.dd3boh.outertune.LocalScrobbler
 import com.dd3boh.outertune.ui.component.FloatingTopBar
 import com.dd3boh.outertune.ui.component.NoWebViewNote
+import com.dd3boh.outertune.ui.utils.WebPages
 import com.dd3boh.outertune.utils.ErrorText
 import com.dd3boh.outertune.utils.AppLanguage
 import com.dd3boh.outertune.utils.LastFmEnd
 import com.dd3boh.outertune.utils.PageFilter
 import com.dd3boh.outertune.utils.WebViewCheck
 import kotlinx.coroutines.launch
+import android.os.Build
+import android.webkit.RenderProcessGoneDetail
+import androidx.annotation.RequiresApi
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import com.dd3boh.outertune.ui.component.SignInPageStoppedNote
 
 /**
  * Last.fm login, in the app rather than in a browser.
@@ -63,6 +70,10 @@ fun LastFmLoginScreen(
     // Last.fm closed by the time the login failed (LastFmEnd): the refusal of the key was the
     // reason, and the card's own words say it better than Last.fm's.
     var closed by remember { mutableStateOf(false) }
+    // The page's own process stopped (#401, WebViewCheck.signInPageGone): said, with the page again on a tap. A new
+    // attempt makes a new web view; the token is still good, since Last.fm takes it only once it is approved.
+    var pageStopped by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
 
     // Ask for the token before showing anything, since the page to load is built from it.
     LaunchedEffect(Unit) {
@@ -106,53 +117,72 @@ fun LastFmLoginScreen(
                 textAlign = TextAlign.Center,
             )
         }
-    } else if (url != null) {
-        AndroidView(
+    } else if (pageStopped) {
+        Box(
             modifier = Modifier
                 .windowInsetsPadding(LocalPlayerAwareWindowInsets.current)
                 .fillMaxSize(),
-            factory = { context ->
-                WebView(context).apply {
-                    // Before Android 13 the first WebView of the process puts the app's words back
-                    // in the phone's language.
-                    AppLanguage.afterWebView(context)
-                    webViewClient = object : WebViewClient() {
-                        // last.fm's page loads last.fm alone: its ad networks were counted as
-                        // InterTune's trackers (PageFilter, 22 Nov 2026).
-                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                            PageFilter.forLastFm(request)
+            contentAlignment = Alignment.Center,
+        ) {
+            SignInPageStoppedNote(onRetry = {
+                pageStopped = false
+                attempt++
+            })
+        }
+    } else if (url != null) key(attempt) {
+        // Under Liquid glass a web page drawn into a layer ends the app (WebPages).
+        WebPages.Page {
+            AndroidView(
+                modifier = Modifier
+                    .windowInsetsPadding(LocalPlayerAwareWindowInsets.current)
+                    .fillMaxSize(),
+                factory = { context ->
+                    WebView(context).apply {
+                        // Before Android 13 the first WebView of the process puts the app's words back
+                        // in the phone's language.
+                        AppLanguage.afterWebView(context)
+                        webViewClient = object : WebViewClient() {
+                            // last.fm's page loads last.fm alone: its ad networks were counted as
+                            // InterTune's trackers (PageFilter, 22 Nov 2026).
+                            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                                PageFilter.forLastFm(request)
 
-                        override fun onPageFinished(view: WebView, pageUrl: String?) {
-                            if (finishing) return
-                            val t = token ?: return
-                            // Do not try to read approval out of the URL. Last.fm shows "Application
-                            // authenticated" on the same /api/auth address rather than redirecting,
-                            // so watching for a redirect waits forever and the screen just sits
-                            // there.
-                            //
-                            // Ask instead. auth.getSession answers with a session once the user has
-                            // approved and an error until then, so attempting it on each page load
-                            // costs one cheap request and needs no guesswork. An unapproved token is
-                            // not consumed by the attempt, so retrying is safe.
-                            scope.launch {
-                                scrobbler.completeLogin(t)
-                                    .onSuccess {
-                                        finishing = true
-                                        navController.navigateUp()
-                                    }
+                            @RequiresApi(Build.VERSION_CODES.O)
+                            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+                                WebViewCheck.signInPageGone(view) { pageStopped = true }
+
+                            override fun onPageFinished(view: WebView, pageUrl: String?) {
+                                if (finishing) return
+                                val t = token ?: return
+                                // Do not try to read approval out of the URL. Last.fm shows "Application
+                                // authenticated" on the same /api/auth address rather than redirecting,
+                                // so watching for a redirect waits forever and the screen just sits
+                                // there.
+                                //
+                                // Ask instead. auth.getSession answers with a session once the user has
+                                // approved and an error until then, so attempting it on each page load
+                                // costs one cheap request and needs no guesswork. An unapproved token is
+                                // not consumed by the attempt, so retrying is safe.
+                                scope.launch {
+                                    scrobbler.completeLogin(t)
+                                        .onSuccess {
+                                            finishing = true
+                                            navController.navigateUp()
+                                        }
+                                }
                             }
                         }
+                        settings.apply {
+                            javaScriptEnabled = true
+                            setSupportZoom(true)
+                            builtInZoomControls = true
+                            displayZoomControls = false
+                        }
+                        loadUrl(url)
                     }
-                    settings.apply {
-                        javaScriptEnabled = true
-                        setSupportZoom(true)
-                        builtInZoomControls = true
-                        displayZoomControls = false
-                    }
-                    loadUrl(url)
                 }
-            }
-        )
+            )
+        }
     }
 
     // Drawn after the branch rather than inside it. The three states here are an error, a blank

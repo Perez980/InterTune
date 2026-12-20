@@ -12,6 +12,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import androidx.core.content.ContextCompat
 import android.os.SystemClock
 import android.os.Build
@@ -86,6 +87,7 @@ import com.dd3boh.outertune.utils.ReportTrail
 import com.dd3boh.outertune.utils.RunLogs
 import com.dd3boh.outertune.utils.dataStore
 import com.dd3boh.outertune.utils.installedFrom
+import com.dd3boh.outertune.utils.scanners.ScanCount
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.dd3boh.outertune.utils.Toaster
@@ -127,6 +129,8 @@ private class LogChoice(
     val installedFrom: String,
     val phoneNow: String,
     val playback: String? = null,
+    /** What the last local scan did with the files it found ([ScanCount]): this run's only, its numbers are kept in memory. */
+    val scan: String? = null,
     /** The settings that bear on the problem and the steps before it ([ReportExtras]): empty and null without Unreleased.REPORT_PLUS. */
     val settings: List<String> = emptyList(),
     val trail: String? = null,
@@ -143,7 +147,7 @@ private class LogChoice(
     val hasExtras: Boolean get() = settings.isNotEmpty() || trail != null
     fun report(): String = ProblemLog.report(
         excerpt, build = build, installedFrom = installedFrom, phoneNow = phoneNow, playback = playback, stops = stops, started = run?.started,
-        settings = settings, trail = trail,
+        scan = scan, settings = settings, trail = trail,
     )
 }
 
@@ -184,6 +188,8 @@ fun ProblemReportDialog(
             val phoneNow = PhoneState.read(context).describe()
             // How playback has gone since the app started: this run's only, see PlayHealth.
             val playback = PlayHealth.thisRun.describe(SystemClock.elapsedRealtime())
+            // What the last local scan did with the files it found: this run's only, see ScanCount (#413).
+            val scan = ScanCount.last?.describe()
             // The settings that bear on the problem and the steps before it: this run's steps only, an earlier run's are gone.
             val plus = Unreleased.REPORT_PLUS
             val prefs = context.dataStore.current
@@ -193,7 +199,7 @@ fun ProblemReportDialog(
             val extrasNow = if (plus) ReportExtras.forLog(lines, excerptNow, prefs, ReportTrail.thisRun, at, facts) else null
             val now = LogChoice(
                 null, excerptNow, StopReasons.read(context), installedFrom, phoneNow, playback,
-                settings = extrasNow?.settings.orEmpty(), trail = extrasNow?.steps,
+                scan = scan, settings = extrasNow?.settings.orEmpty(), trail = extrasNow?.steps,
             )
             val earlier = if (Unreleased.PREVIOUS_LOGS) {
                 RunLogs.earlier(context).map {
@@ -239,6 +245,8 @@ fun ProblemReportDialog(
     when (val done = outcome) {
         is ReportRelay.Outcome.Sent -> return SentDialog(done, onDismiss)
         ReportRelay.Outcome.Held -> return HeldDialog(onDismiss)
+        // The site holds a crash as known only from the crash page ("Crash: " titles); here, only held.
+        is ReportRelay.Outcome.Known -> return HeldDialog(onDismiss)
         else -> Unit
     }
 
@@ -490,7 +498,7 @@ internal fun HeldDialog(onDismiss: () -> Unit) {
 
 /** [this], marked as the newest run in which something went wrong, or, [older], as one from an older version. */
 private fun LogChoice.marked(older: Boolean) =
-    LogChoice(run, excerpt, stops, installedFrom, phoneNow, playback, settings, trail, latestProblem = !older, olderProblem = older)
+    LogChoice(run, excerpt, stops, installedFrom, phoneNow, playback, scan, settings, trail, latestProblem = !older, olderProblem = older)
 
 /**
  * [items], newest first, with the newest that [hasProblem] moved to the front, and its place there
@@ -568,12 +576,34 @@ private fun LogList(choices: List<LogChoice>, picked: Int, showAll: Boolean, onP
     }
 }
 
-/** What is not a setting but bears on an area, to sit beside its settings: whether the microphone is allowed, for recognition. */
-private fun reportFacts(context: Context, area: ReportSettings.Area): List<String> =
-    if (area == ReportSettings.Area.RECOGNITION) {
+/**
+ * What is not a setting but bears on an area, to sit beside its settings: whether the microphone is allowed, for
+ * recognition, and for playback the phone's own music volume when nothing can be heard at it (ReportSettings.appVolume
+ * says the app's).
+ */
+private fun reportFacts(context: Context, area: ReportSettings.Area): List<String> = when (area) {
+    ReportSettings.Area.RECOGNITION -> {
         val allowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         listOf(if (allowed) "microphone allowed" else "microphone not allowed")
-    } else emptyList()
+    }
+    ReportSettings.Area.PLAYBACK -> listOfNotNull(phoneMusicVolume(context))
+    else -> emptyList()
+}
+
+/**
+ * The phone's music volume when it is muted or at nought, or null: #454 ("now I can't hear the music") came with a log in
+ * which nothing had failed, and nothing in the report said where the phone's own volume was.
+ */
+private fun phoneMusicVolume(context: Context): String? {
+    val audio = context.getSystemService(AudioManager::class.java) ?: return null
+    return runCatching {
+        when {
+            audio.isStreamMute(AudioManager.STREAM_MUSIC) -> "phone's music volume muted"
+            audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 -> "phone's music volume 0"
+            else -> null
+        }
+    }.getOrNull()
+}
 
 /** Which of [count] logs are listed: all of them, or the first [FIRST_SHOWN] and the picked one. */
 internal fun shownLogs(count: Int, picked: Int, showAll: Boolean): List<Int> =
